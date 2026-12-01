@@ -1,7 +1,3 @@
-pub fn tuple_first_mut<A, B>(tuple: &mut (A, B)) -> &mut A {
-    &mut tuple.0
-}
-
 pub fn mask_token(token: &str) -> String {
     format!("{}…", &token[..token.len().min(8)])
 }

@@ -1,18 +1,23 @@
 use regex::Regex;
 use std::sync::LazyLock;
 
-static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{8,10}:[A-Za-z0-9_-]{35}$").unwrap());
+static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d{6,}:[A-Za-z0-9_-]{30,}").unwrap());
 
-/// Finds the first whitespace-separated word that is a well-formed bot token.
+/// Finds the first token-like substring, including in quotes or punctuation.
 pub fn get_token(message_text: &str) -> Option<&str> {
-    message_text
-        .split_whitespace()
-        .find(|word| RE.is_match(word))
+    RE.find(message_text).map(|found| found.as_str())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_quoted_tokens_with_punctuation() {
+        let token = "123456:abcdefghijklmnopqrstuvwxyz1234";
+        let text = format!("token=\"{token}\".");
+        assert_eq!(get_token(&text), Some(token));
+    }
 
     #[test]
     fn check_token_fail() {

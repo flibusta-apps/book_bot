@@ -36,7 +36,7 @@ serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
 
 # Telegram bot framework
-teloxide = { package = "teloxide-fork", git = "https://github.com/teloxide-fork/teloxide.git", rev = "632ed8ef2fb68860fb14ecc15ec0159ac4f0eb4b", features = [
+teloxide = { package = "teloxide-fork", version = "0.19.0", features = [
     "macros",
     "webhooks-axum",
     "cache-me",
@@ -59,6 +59,7 @@ moka = { version = "0.12.10", features = ["future"] }
 
 anyhow = "1.0.98"
 thiserror = "2.0.19"
+tempfile = "3"
 
 [dev-dependencies]
 http = "1"

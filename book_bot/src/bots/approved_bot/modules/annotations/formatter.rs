@@ -17,7 +17,7 @@ impl AnnotationFormat for BookAnnotation {
     }
 
     fn is_normal_text(&self) -> bool {
-        !self.text.replace(['\n', ' '], "").is_empty()
+        self.text.chars().any(|ch| !matches!(ch, '\n' | ' '))
     }
 }
 
@@ -31,6 +31,6 @@ impl AnnotationFormat for AuthorAnnotation {
     }
 
     fn is_normal_text(&self) -> bool {
-        !self.text.replace(['\n', ' '], "").is_empty()
+        self.text.chars().any(|ch| !matches!(ch, '\n' | ' '))
     }
 }

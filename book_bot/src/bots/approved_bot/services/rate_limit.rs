@@ -54,6 +54,12 @@ pub struct RateLimitInfo {
     pub operation: Option<CacheRateLimitOperation>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Cache service rate limited the request; retry after {retry_after_secs}s")]
+pub struct CacheRateLimited {
+    pub retry_after_secs: u64,
+}
+
 /// Default wait when neither `Retry-After` header nor body `retry_after_secs` is present.
 const DEFAULT_RETRY_AFTER_SECS: u64 = 5;
 
@@ -112,19 +118,34 @@ impl RateLimitInfo {
             .headers()
             .get(RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok());
+            .and_then(|v| {
+                let v = v.trim();
+                v.parse::<u64>().ok().or_else(|| {
+                    chrono::DateTime::parse_from_rfc2822(v).ok().map(|date| {
+                        let millis = (date.to_utc() - chrono::Utc::now())
+                            .num_milliseconds()
+                            .max(0);
+                        (millis as u64).div_ceil(1000)
+                    })
+                })
+            });
 
         // Read body once (bounded), try to parse as RateLimitError for operation details.
-        let (body_secs, operation) = match read_bounded_body(response).await {
-            Some(text) => match serde_json::from_str::<RateLimitError>(&text) {
-                Ok(rl) => (rl.retry_after_secs, rl.operation),
-                Err(err) => {
-                    warn!("Failed to parse 429 body: {err}, body: {text}");
-                    (None, None)
-                }
-            },
-            None => (None, None),
-        };
+        let (body_secs, operation) =
+            match tokio::time::timeout(Duration::from_secs(2), read_bounded_body(response))
+                .await
+                .ok()
+                .flatten()
+            {
+                Some(text) => match serde_json::from_str::<RateLimitError>(&text) {
+                    Ok(rl) => (rl.retry_after_secs, rl.operation),
+                    Err(err) => {
+                        warn!("Failed to parse 429 body: {err}");
+                        (None, None)
+                    }
+                },
+                None => (None, None),
+            };
 
         let secs = from_header.unwrap_or(body_secs.unwrap_or(DEFAULT_RETRY_AFTER_SECS));
 
@@ -137,16 +158,11 @@ impl RateLimitInfo {
 
 /// Execute a fallible request with automatic 429 retry + exponential backoff.
 ///
-/// * `has_user_id` — whether `X-User-Id` was sent. Anonymous requests (no
-///   user ID) share a rate-limit slot — per spec they must **not** be retried
-///   because retries only worsen congestion on the shared slot.
+/// Cache throttling is shared: the server does not read `X-User-Id`.
 /// * `make_request` — closure that produces a fresh `reqwest::Response`
 ///   (called once per attempt so the body can be re-created).
 /// * Returns the first successful response, or the last error.
-pub async fn retry_on_429<F, Fut>(
-    has_user_id: bool,
-    make_request: F,
-) -> anyhow::Result<reqwest::Response>
+pub async fn retry_on_429<F, Fut>(make_request: F) -> anyhow::Result<reqwest::Response>
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
@@ -163,32 +179,11 @@ where
 
         let info = RateLimitInfo::from_response(response).await;
 
-        // Anonymous requests share a rate limit — don't retry.
-        if !has_user_id {
-            return Err(anyhow::anyhow!(
-                "rate_limit_exceeded (anonymous): operation={}, retry_after={}s",
-                info.operation
-                    .map(|op| op.to_string())
-                    .unwrap_or_else(|| "unknown".into()),
-                info.retry_after.as_secs(),
-            ));
-        }
-
-        if info.retry_after > MAX_WAIT {
-            warn!(
-                "Rate limited: server-requested retry_after={}s exceeds MAX_WAIT={}s, \
-                 aborting instead of sleeping, operation={:?}",
-                info.retry_after.as_secs(),
-                MAX_WAIT.as_secs(),
-                info.operation,
-            );
-            return Err(anyhow::anyhow!(
-                "rate_limit_exceeded (retry_after too long): operation={}, retry_after={}s",
-                info.operation
-                    .map(|op| op.to_string())
-                    .unwrap_or_else(|| "unknown".into()),
-                info.retry_after.as_secs(),
-            ));
+        if info.retry_after > MAX_WAIT || attempt + 1 >= max_attempts {
+            return Err(CacheRateLimited {
+                retry_after_secs: info.retry_after.as_secs(),
+            }
+            .into());
         }
 
         let backoff = Duration::from_secs(2u64.saturating_pow(attempt));
@@ -201,16 +196,6 @@ where
             info.operation,
             wait.as_secs(),
         );
-
-        if attempt + 1 >= max_attempts {
-            return Err(anyhow::anyhow!(
-                "rate_limit_exceeded: operation={}, retry_after={}s",
-                info.operation
-                    .map(|op| op.to_string())
-                    .unwrap_or_else(|| "unknown".into()),
-                info.retry_after.as_secs(),
-            ));
-        }
 
         sleep(wait).await;
         attempt += 1;
@@ -325,10 +310,17 @@ mod tests {
         };
 
         let start = std::time::Instant::now();
-        let result = retry_on_429(true, make_response).await;
+        let result = retry_on_429(make_response).await;
         let elapsed = start.elapsed();
 
-        assert!(result.is_err());
+        assert_eq!(
+            result
+                .unwrap_err()
+                .downcast::<CacheRateLimited>()
+                .unwrap()
+                .retry_after_secs,
+            3600
+        );
         assert!(
             elapsed < Duration::from_secs(1),
             "must not sleep when retry_after exceeds MAX_WAIT, took {elapsed:?}"

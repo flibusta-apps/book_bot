@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use teloxide::dptree::di::DependencyMap;
 use tracing::log;
 
 use super::error_classification::is_expected_telegram_error;
@@ -25,6 +26,7 @@ where
     fn handle_error(
         self: Arc<Self>,
         error: E,
+        _deps: DependencyMap,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
         Box::pin(async move {
             let error_string = format!("{:?}", error);

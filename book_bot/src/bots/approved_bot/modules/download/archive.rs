@@ -24,7 +24,7 @@ use crate::{
             services::{
                 batch_downloader::{
                     create_task, get_task, CreateTaskData, QueueFull, Task, TaskObjectType,
-                    TaskStatus,
+                    TaskStatus, TaskStatusUnavailable,
                 },
                 book_cache::download_file_by_link,
                 build_url,
@@ -39,7 +39,8 @@ use crate::{
 };
 
 use super::{
-    callback_data::DownloadArchiveQueryData, file_send::_send_downloaded_file,
+    callback_data::DownloadArchiveQueryData,
+    file_send::{acquire_download_permit, send_downloaded_file},
     keyboards::get_check_keyboard,
 };
 
@@ -221,42 +222,51 @@ pub async fn wait_archive(
 
     let deadline = time::Instant::now() + archive_wait_max();
     let mut interval = time::interval(Duration::from_secs(15));
+    interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
 
-    let task = loop {
-        interval.tick().await;
+    let poll = async {
+        loop {
+            interval.tick().await;
 
-        let task = match get_task(&task_id).await {
-            Ok(v) => v,
-            Err(err) => {
-                guard.deliver(None).await;
-                log::error!("{err:?}");
-                return Err(err);
+            let task = match get_task(&task_id).await {
+                Ok(v) => v,
+                Err(err) if err.is::<TaskStatusUnavailable>() => {
+                    log::warn!("Temporary polling failure for archive task {task_id}: {err:?}");
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            if !is_in_progress(&task) {
+                return Ok(task);
             }
-        };
 
-        if !is_in_progress(&task) {
-            break task;
-        }
-
-        if time::Instant::now() >= deadline {
-            log::warn!("Archive task {task_id} wait deadline exceeded");
-            guard.deliver(None).await;
-            return Ok(());
-        }
-
-        let subscribers = ACTIVE_TASKS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&task_id)
-            .cloned()
-            .unwrap_or_default();
-        for subscriber in subscribers {
-            let _ = show_progress(&subscriber.bot, &subscriber.message, &task).await;
+            let subscribers = ACTIVE_TASKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&task_id)
+                .cloned()
+                .unwrap_or_default();
+            for subscriber in subscribers {
+                let _ = show_progress(&subscriber.bot, &subscriber.message, &task).await;
+            }
         }
     };
 
-    guard.deliver(Some(&task)).await;
-    Ok(())
+    match time::timeout_at(deadline, poll).await {
+        Ok(Ok(task)) => {
+            guard.deliver(Some(&task)).await;
+            Ok(())
+        }
+        Ok(Err(err)) => {
+            guard.deliver(None).await;
+            Err(err)
+        }
+        Err(_) => {
+            // The last progress message already has the manual check button.
+            log::warn!("Archive task {task_id} wait deadline exceeded");
+            Ok(())
+        }
+    }
 }
 
 /// Handles the "check status" button: a single `get_task`, no new loop.
@@ -275,6 +285,7 @@ pub async fn check_archive_status(
 
     let task = match get_task(&task_id).await {
         Ok(v) => v,
+        Err(err) if err.is::<TaskStatusUnavailable>() => return Err(err),
         Err(err) => {
             send_error_message(&bot, message.chat.id, message.id).await;
             log::error!("{err:?}");
@@ -302,13 +313,7 @@ async fn finish_task(
 ) -> BotHandlerInternal {
     let bot = bot.clone();
     if task.status == TaskStatus::Failed {
-        let is_rate_limit = task
-            .error_message
-            .as_deref()
-            .map(|msg| msg.to_lowercase().contains("rate limit"))
-            .unwrap_or(false);
-
-        if is_rate_limit {
+        if task.is_rate_limited() {
             log::warn!(
                 "Rate limit hit for user {} on task {}",
                 message.chat.id,
@@ -318,7 +323,10 @@ async fn finish_task(
                 &bot,
                 message.chat.id,
                 message.id,
-                RATE_LIMIT_ERROR,
+                task.retry_after_secs.map_or_else(
+                    || RATE_LIMIT_ERROR.to_owned(),
+                    |secs| format!("Слишком много запросов, попробуйте через {secs} сек."),
+                ),
                 Some(InlineKeyboardMarkup::new(
                     Vec::<Vec<InlineKeyboardButton>>::new(),
                 )),
@@ -352,6 +360,13 @@ async fn finish_task(
     )?
     .to_string();
 
+    let permit = match acquire_download_permit().await {
+        Ok(permit) => permit,
+        Err(err) => {
+            log::warn!("Archive delivery skipped: {err}");
+            return send_archive_link(&bot, message.chat.id, message.id, &task).await;
+        }
+    };
     let downloaded_data = match download_file_by_link(
         task.result_filename.as_deref().unwrap_or_default(),
         link,
@@ -361,21 +376,24 @@ async fn finish_task(
         Ok(v) => match v {
             Some(v) => v,
             None => {
+                drop(permit);
                 send_error_message(&bot, message.chat.id, message.id).await;
                 return Ok(());
             }
         },
         Err(err) => {
+            drop(permit);
             send_error_message(&bot, message.chat.id, message.id).await;
             log::warn!("{err:?}");
             return Err(err);
         }
     };
 
-    match _send_downloaded_file(
+    match send_downloaded_file(
         &MaybeInaccessibleMessage::Regular(Box::new(message.clone())),
         &bot,
         downloaded_data,
+        permit,
     )
     .await
     {

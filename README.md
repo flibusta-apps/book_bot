@@ -17,7 +17,9 @@ All variables below are read once at startup by `Config::load()` in `book_bot/sr
 | Variable | Required | Purpose |
 |---|---|---|
 | `TELEGRAM_BOT_API_ROOT` | yes | Base URL of the Telegram Bot API server (local `telegram-bot-api` instance or `https://api.telegram.org`) |
-| `WEBHOOK_BASE_URL` | yes | Public base URL Telegram/webhook clients use to reach this service |
+| `TELEGRAM_API_READINESS_URL` | no | Explicit health endpoint that must return HTTP 2xx before startup. If unset, startup only checks that `TELEGRAM_BOT_API_ROOT` responds; any HTTP status counts (local Bot API roots often return 404). |
+| `WEBHOOK_BASE_URL` | unless `PUBLIC_WEBHOOK_BASE_URL` is set | Legacy public webhook base; `WEBHOOK_PORT` is appended |
+| `PUBLIC_WEBHOOK_BASE_URL` | no | Public webhook base including any public port; independent of the listen port |
 | `WEBHOOK_PORT` | yes | Port the webhook/health/metrics server binds to |
 | `WEBHOOK_SECRET_TOKEN` | yes | Non-empty secret (1-256 chars of `A-Za-z0-9_-`) used to validate incoming webhook requests |
 | `MANAGER_URL` | yes | Base URL of the bots-manager service (source of approved bot tokens) |
@@ -26,6 +28,7 @@ All variables below are read once at startup by `Config::load()` in `book_bot/sr
 | `USER_SETTINGS_API_KEY` | yes | API key for `USER_SETTINGS_URL` |
 | `BOOK_SERVER_URL` | yes | Base URL of the book-library/annotations service |
 | `BOOK_SERVER_API_KEY` | yes | API key for `BOOK_SERVER_URL` |
+| `ANNOTATION_IMAGES_BASE_URL` | no | Base URL for relative image paths (use a trailing `/` for a directory); relative images are skipped if unset |
 | `CACHE_SERVER_URL` | yes | Base URL of the channel-cache service |
 | `CACHE_SERVER_API_KEY` | yes | API key for `CACHE_SERVER_URL` |
 | `BATCH_DOWNLOADER_URL` | yes | Internal base URL of the batch-downloader service |

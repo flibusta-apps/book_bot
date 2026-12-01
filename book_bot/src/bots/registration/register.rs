@@ -37,7 +37,7 @@ async fn get_bot_username(token: &str) -> Option<String> {
     let bot = Bot::with_client(token, REGISTER_CLIENT.clone())
         .set_api_url(config::CONFIG.telegram_bot_api.clone());
     match bot.get_me().send().await {
-        Ok(v) => v.username.clone(),
+        Ok(v) => v.username().map(str::to_owned),
         Err(_) => None,
     }
 }

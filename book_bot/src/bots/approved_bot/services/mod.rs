@@ -115,6 +115,26 @@ pub async fn check_response<T: DeserializeOwned>(
     }
 }
 
+/// Responses for routes that carry user input in the URI. Do not log the
+/// URL, response body, or raw reqwest error (which may include the URL).
+pub async fn check_search_response<T: DeserializeOwned>(
+    response: reqwest::Response,
+    route: &str,
+) -> anyhow::Result<Option<T>> {
+    let status = response.status();
+    if status == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        log::error!("HTTP {status} from {route}");
+        return Err(anyhow::anyhow!("HTTP {status} from {route}"));
+    }
+    response.json().await.map(Some).map_err(|_| {
+        log::error!("Invalid JSON from {route} (HTTP {status})");
+        anyhow::anyhow!("Invalid JSON from {route} (HTTP {status})")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

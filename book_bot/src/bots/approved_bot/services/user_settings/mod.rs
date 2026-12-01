@@ -25,15 +25,6 @@ pub enum DefaultSearchType {
 }
 
 impl DefaultSearchType {
-    pub fn as_api_str(self) -> &'static str {
-        match self {
-            DefaultSearchType::Book => "book",
-            DefaultSearchType::Author => "author",
-            DefaultSearchType::Series => "series",
-            DefaultSearchType::Translator => "translator",
-        }
-    }
-
     pub fn from_api_str(s: &str) -> Option<Self> {
         match s {
             "book" => Some(DefaultSearchType::Book),
@@ -167,33 +158,26 @@ pub async fn get_user_or_default_lang_codes(user_id: UserId) -> SmallVec<[SmartS
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn create_or_update_user_settings(
-    user_id: UserId,
-    last_name: &str,
-    first_name: &str,
-    username: &str,
-    source: &str,
-    allowed_langs: SmallVec<[SmartString; 3]>,
-    default_search: Option<DefaultSearchType>,
-    file_name_lang: FileNameLang,
+pub async fn ensure_user_settings(
+    user: &teloxide::types::User,
+    me: &teloxide::types::Me,
 ) -> anyhow::Result<UserSettings> {
-    let default_search_json = match &default_search {
-        Some(t) => serde_json::Value::String(t.as_api_str().to_string()),
-        None => serde_json::Value::Null,
-    };
+    let user_id = user.id;
     let body = json!({
         "user_id": user_id,
-        "last_name": last_name,
-        "first_name": first_name,
-        "username": username,
-        "source": source,
-        "allowed_langs": allowed_langs.into_vec(),
-        "default_search": default_search_json,
-        "file_name_lang": file_name_lang.as_api_str(),
+        "last_name": user.last_name.as_deref().unwrap_or(""),
+        "first_name": user.first_name,
+        "username": user.username.as_deref().unwrap_or(""),
+        "source": me.username().unwrap_or_default(),
+        "allowed_langs": default_lang_codes().into_vec(),
+        "default_search": null,
+        "file_name_lang": FileNameLang::default(),
     });
 
-    let url = build_url(&config::CONFIG.user_settings_url, ["users", ""])?;
+    let url = build_url(
+        &config::CONFIG.user_settings_url,
+        ["users", &user_id.to_string(), "ensure"],
+    )?;
 
     let response = HTTP_CLIENT
         .post(url)
@@ -207,10 +191,9 @@ pub async fn create_or_update_user_settings(
         .await?
         .ok_or_else(|| anyhow::anyhow!("user-settings service returned an empty response"))?;
 
-    // Update the cache only after a successful write, with the returned state.
-    USER_SETTINGS_CACHE
-        .insert(user_id, Some(settings.clone()))
-        .await;
+    // Invalidate instead of publishing a snapshot that may already be older
+    // than a concurrently completed settings mutation.
+    USER_SETTINGS_CACHE.invalidate(&user_id).await;
 
     Ok(settings)
 }
@@ -220,9 +203,6 @@ pub async fn create_or_update_user_settings(
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum UserSettingsPatch {
-    Languages {
-        allowed_langs: SmallVec<[SmartString; 3]>,
-    },
     DefaultSearch {
         default_search: Option<DefaultSearchType>,
     },
@@ -255,25 +235,38 @@ pub async fn patch_user_settings(
     Ok(settings)
 }
 
-/// Creation wrapper used by the background activity-update fallback.
-pub async fn save_user_settings(
-    user: &teloxide::types::User,
-    me: &teloxide::types::Me,
-    allowed_langs: SmallVec<[SmartString; 3]>,
-    default_search: Option<DefaultSearchType>,
-    file_name_lang: FileNameLang,
+#[derive(Debug, thiserror::Error)]
+#[error("Cannot remove the user's last language")]
+pub struct LastUserLanguage;
+
+pub async fn set_user_language(
+    user_id: UserId,
+    code: &str,
+    enabled: bool,
 ) -> anyhow::Result<UserSettings> {
-    create_or_update_user_settings(
-        user.id,
-        user.last_name.as_deref().unwrap_or(""),
-        &user.first_name,
-        user.username.as_deref().unwrap_or(""),
-        me.username.as_deref().unwrap_or_default(),
-        allowed_langs,
-        default_search,
-        file_name_lang,
-    )
-    .await
+    let url = build_url(
+        &config::CONFIG.user_settings_url,
+        ["users", &user_id.to_string(), "languages", code],
+    )?;
+    let method = if enabled {
+        reqwest::Method::POST
+    } else {
+        reqwest::Method::DELETE
+    };
+    let response = HTTP_CLIENT
+        .request(method, url)
+        .header("Authorization", &config::CONFIG.user_settings_api_key)
+        .send()
+        .await?;
+    if !enabled && response.status() == StatusCode::CONFLICT {
+        USER_SETTINGS_CACHE.invalidate(&user_id).await;
+        return Err(LastUserLanguage.into());
+    }
+    let settings = check_response(response, &[StatusCode::NOT_FOUND])
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("User or language not found"))?;
+    USER_SETTINGS_CACHE.invalidate(&user_id).await;
+    Ok(settings)
 }
 
 /// Returns the user's default search type from the shared settings cache.
@@ -364,12 +357,6 @@ mod tests {
     #[test]
     fn patches_serialize_only_the_selected_field() {
         for (patch, expected) in [
-            (
-                UserSettingsPatch::Languages {
-                    allowed_langs: smallvec!["uk".into()],
-                },
-                json!({"allowed_langs": ["uk"]}),
-            ),
             (
                 UserSettingsPatch::DefaultSearch {
                     default_search: Some(DefaultSearchType::Author),

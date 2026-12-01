@@ -38,6 +38,9 @@ use self::{
 };
 
 use super::utils::pagination::{generic_get_pagination_keyboard, paginate, PaginationTexts};
+use crate::bots::registration::utils::get_token;
+
+const TOKEN_SEARCH_REFUSED: &str = "Токены ботов нельзя отправлять в поиск. Для регистрации лучше использовать личный чат этого бота.";
 
 #[log_handler("search")]
 async fn generic_search_pagination_handler<T, P, Fut>(
@@ -66,6 +69,10 @@ where
             return Ok(());
         }
     };
+
+    if get_token(&query).is_some() {
+        return safe_send_message(&bot, chat_id, TOKEN_SEARCH_REFUSED, None).await;
+    }
 
     let allowed_langs = get_user_or_default_lang_codes(user_id).await;
 
@@ -122,6 +129,13 @@ where
 pub async fn message_handler(message: Message, bot: CacheMe<Throttle<Bot>>) -> BotHandlerInternal {
     let query = message.text().map(|t| t.trim()).filter(|t| !t.is_empty());
     let user_id = message.from.as_ref().map(|u| u.id);
+
+    if query.is_some_and(|query| get_token(query).is_some()) {
+        if message.chat.is_private() && user_id.is_some() {
+            return crate::bots::registration::message_handler(message, bot).await;
+        }
+        return safe_send_message(&bot, message.chat.id, TOKEN_SEARCH_REFUSED, None).await;
+    }
 
     if let (Some(user_id), Some(query)) = (user_id, query) {
         if let Some(default_type) = get_user_default_search(user_id).await {

@@ -108,14 +108,18 @@ enum RawToken {
     Close(Tag),
 }
 
+// Leave room for multi-page prose and upstream-sanitized anchor attributes;
+// the separate token and nesting caps bound structure regardless of bytes.
+const MAX_INPUT_BYTES: usize = 64 * 1024;
+const MAX_NESTING: usize = 16;
+const MAX_TOKENS: usize = 1024;
+const MAX_FALLBACK_BYTES: usize = 4096;
+
 /// Decode a single HTML entity in `rest` (the string right after `&`).
 /// Returns `(decoded_char, bytes_consumed_including_semicolon)` or `None`
 /// if it's not a recognized entity.
 fn try_decode_entity(rest: &str) -> Option<(char, usize)> {
-    let semi = rest.find(';')?;
-    if semi > 12 {
-        return None;
-    }
+    let semi = rest.as_bytes().iter().take(13).position(|b| *b == b';')?;
     let body = &rest[..semi];
     let consumed = semi + 1;
 
@@ -163,9 +167,9 @@ fn parse_bracket(s: &str) -> Option<ParsedBracket> {
     if !s.starts_with('[') {
         return None;
     }
-    let close_idx = s.find(']')?;
+    let close_idx = s[1..].find(['[', ']'])? + 1;
     let inner = &s[1..close_idx];
-    if inner.contains('[') || inner.is_empty() {
+    if s.as_bytes()[close_idx] != b']' || inner.is_empty() {
         return None;
     }
     let (is_closing, inner) = match inner.strip_prefix('/') {
@@ -225,7 +229,10 @@ fn parse_html_a(s: &str) -> Option<(Option<RawToken>, usize)> {
     if !looks_like_a_open {
         return None;
     }
-    let close_idx = s.find('>')?;
+    let close_idx = s[1..].find(['<', '>'])? + 1;
+    if s.as_bytes()[close_idx] != b'>' {
+        return None;
+    }
     let tag_body = &s[..close_idx];
     let total_len = close_idx + 1;
 
@@ -286,10 +293,11 @@ fn decode_entities_fully(s: &str) -> String {
 }
 
 /// Scan raw input into a flat (non-normalized) token stream.
-fn scan(raw: &str) -> Vec<RawToken> {
+fn scan(raw: &str) -> Option<Vec<RawToken>> {
     let mut tokens: Vec<RawToken> = Vec::new();
     let mut cur_text = String::new();
     let mut rest = raw;
+    let mut markup_count = 0;
 
     macro_rules! flush_text {
         () => {
@@ -300,10 +308,14 @@ fn scan(raw: &str) -> Vec<RawToken> {
     }
 
     while !rest.is_empty() {
+        if tokens.len() > MAX_TOKENS || markup_count > MAX_TOKENS {
+            return None;
+        }
         let c = rest.chars().next().unwrap();
 
         if c == '[' {
             if let Some(bracket) = parse_bracket(rest) {
+                markup_count += 1;
                 let lower_name = bracket.name.to_ascii_lowercase();
 
                 if let Some(tag) = simple_tag_for(&lower_name) {
@@ -336,13 +348,15 @@ fn scan(raw: &str) -> Vec<RawToken> {
                                 None
                             }
                         }
-                        None => {
-                            let lower_after = after_open.to_ascii_lowercase();
-                            lower_after.find("[/url]").and_then(|close_pos| {
+                        None => after_open
+                            .as_bytes()
+                            .windows(6)
+                            .take(2049)
+                            .position(|part| part.eq_ignore_ascii_case(b"[/url]"))
+                            .and_then(|close_pos| {
                                 let trimmed = after_open[..close_pos].trim();
                                 is_valid_url(trimmed).then(|| trimmed.to_string())
-                            })
-                        }
+                            }),
                     };
 
                     if let Some(href) = href_opt {
@@ -372,6 +386,7 @@ fn scan(raw: &str) -> Vec<RawToken> {
 
         if c == '<' {
             if let Some((tok_opt, len)) = parse_html_a(rest) {
+                markup_count += 1;
                 flush_text!();
                 if let Some(tok) = tok_opt {
                     tokens.push(tok);
@@ -401,7 +416,7 @@ fn scan(raw: &str) -> Vec<RawToken> {
     }
 
     flush_text!();
-    tokens
+    (tokens.len() <= MAX_TOKENS && markup_count <= MAX_TOKENS).then_some(tokens)
 }
 
 struct StackEntry {
@@ -416,11 +431,14 @@ fn same_kind(a: &Tag, b: &Tag) -> bool {
 /// Normalize a raw token stream: resolve tag-stack crossing/unmatched
 /// closes, drop nested links (both their Open and matching Close), and
 /// auto-close everything left open at EOF.
-fn normalize(raw_tokens: Vec<RawToken>) -> Vec<Token> {
+fn normalize(raw_tokens: Vec<RawToken>) -> Option<Vec<Token>> {
     let mut out: Vec<Token> = Vec::new();
     let mut stack: Vec<StackEntry> = Vec::new();
 
     for rt in raw_tokens {
+        if out.len() > MAX_TOKENS {
+            return None;
+        }
         match rt {
             RawToken::Text(s) => {
                 if !s.is_empty() {
@@ -428,6 +446,9 @@ fn normalize(raw_tokens: Vec<RawToken>) -> Vec<Token> {
                 }
             }
             RawToken::Open(tag) => {
+                if stack.len() >= MAX_NESTING {
+                    return None;
+                }
                 let suppress = matches!(tag, Tag::Link { .. })
                     && stack.iter().any(|e| matches!(e.tag, Tag::Link { .. }));
                 if !suppress {
@@ -481,13 +502,24 @@ fn normalize(raw_tokens: Vec<RawToken>) -> Vec<Token> {
         }
     }
 
-    out
+    (out.len() <= MAX_TOKENS).then_some(out)
 }
 
 /// Tokenize raw annotation text into a normalized (tag-stack-balanced)
 /// token stream ready for rendering.
 pub fn tokenize(raw: &str) -> Vec<Token> {
-    normalize(scan(raw))
+    if raw.len() <= MAX_INPUT_BYTES {
+        if let Some(tokens) = scan(raw).and_then(normalize) {
+            return tokens;
+        }
+    }
+
+    let cutoff = raw.floor_char_boundary(MAX_FALLBACK_BYTES);
+    let mut text = decode_entities_fully(&raw[..cutoff]);
+    if cutoff < raw.len() {
+        text.push('…');
+    }
+    vec![Token::Text(text)]
 }
 
 fn rich_text_kind_for(tag: &Tag, text: teloxide::types::RichText) -> teloxide::types::RichTextKind {
@@ -571,6 +603,24 @@ pub fn to_rich_text(tokens: &[Token]) -> teloxide::types::RichText {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markup_budgets_fall_back_to_bounded_plain_text() {
+        for raw in [
+            "[b]".repeat(MAX_NESTING + 1) + "text",
+            "[b]x[/b]".repeat(MAX_TOKENS),
+            "я".repeat(MAX_INPUT_BYTES),
+        ] {
+            let tokens = tokenize(&raw);
+            assert!(
+                matches!(&tokens[..], [Token::Text(text)] if text.len() <= MAX_FALLBACK_BYTES + 3)
+            );
+            assert!(matches!(
+                to_rich_text(&tokens),
+                teloxide::types::RichText::Plain(_)
+            ));
+        }
+    }
 
     fn render_all(tokens: &[Token]) -> String {
         let mut out = String::new();
