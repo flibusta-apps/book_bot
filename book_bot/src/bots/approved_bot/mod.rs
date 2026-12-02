@@ -16,9 +16,7 @@ use teloxide::{
 };
 
 use crate::{
-    bots::approved_bot::services::user_settings::{
-        default_lang_codes, get_user_settings, save_user_settings,
-    },
+    bots::approved_bot::services::user_settings::ensure_user_settings,
     bots_manager::USER_ACTIVITY_CACHE,
 };
 
@@ -72,20 +70,10 @@ async fn run_activity_update(me: &teloxide::types::Me, user: &teloxide::types::U
         Err(_) => return false,
     }
 
-    // Only create a default profile after a confirmed 404; on any service
-    // error do nothing so existing settings are never overwritten.
-    match get_user_settings(user.id).await {
-        Ok(None) => {
-            if save_user_settings(user, me, default_lang_codes(), None, Default::default())
-                .await
-                .is_err()
-            {
-                return false;
-            }
-            matches!(update_user_activity(user.id).await, Ok(true))
-        }
-        Ok(Some(_)) | Err(_) => false,
-    }
+    // The activity endpoint returned 404; ensure creates defaults without
+    // overwriting a profile that another request may have just created.
+    ensure_user_settings(user, me).await.is_ok()
+        && matches!(update_user_activity(user.id).await, Ok(true))
 }
 
 async fn _update_activity(me: teloxide::types::Me, user: teloxide::types::User) -> Option<()> {
@@ -143,7 +131,6 @@ fn update_user_activity_handler() -> BotHandler {
 }
 
 pub fn get_approved_handler() -> (BotHandler, BotCommands) {
-    modules::download::file_send::initialize_temp_directory();
     (
         dptree::entry()
             .branch(ignore_channel_messages())
@@ -151,6 +138,7 @@ pub fn get_approved_handler() -> (BotHandler, BotCommands) {
             .branch(ignore_user_edited_message())
             .branch(ignore_chat_join_request())
             .branch(update_user_activity_handler())
+            .branch(get_manager_handler())
             .branch(get_help_handler())
             .branch(get_settings_handler())
             .branch(get_support_handler())
@@ -159,7 +147,6 @@ pub fn get_approved_handler() -> (BotHandler, BotCommands) {
             .branch(get_annotations_handler())
             .branch(get_book_handler())
             .branch(get_update_log_handler())
-            .branch(get_manager_handler())
             .branch(get_search_handler()),
         Some(vec![
             BotCommand::new("random", "🎲 Попытать удачу"),

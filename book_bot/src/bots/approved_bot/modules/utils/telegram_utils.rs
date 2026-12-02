@@ -40,7 +40,7 @@ pub async fn safe_edit_message_text(
             ApiError::MessageNotModified => Ok(()),
             ApiError::MessageToEditNotFound | ApiError::MessageIdInvalid => {
                 // Original message was deleted, send as new message
-                let mut send_request = bot.send_message(chat_id, &text);
+                let mut send_request = bot.send_message(&text).chat_id(chat_id);
                 if let Some(keyboard) = keyboard {
                     send_request = send_request.reply_markup(keyboard);
                 }
@@ -115,7 +115,7 @@ pub async fn safe_send_message(
     keyboard: Option<InlineKeyboardMarkup>,
 ) -> BotHandlerInternal {
     let text = text.into();
-    let mut request = bot.send_message(chat_id, &text);
+    let mut request = bot.send_message(&text).chat_id(chat_id);
 
     if let Some(keyboard) = keyboard {
         request = request.reply_markup(keyboard);
@@ -148,7 +148,10 @@ pub async fn safe_send_message_html(
     keyboard: Option<InlineKeyboardMarkup>,
 ) -> BotHandlerInternal {
     let text = text.into();
-    let mut request = bot.send_message(chat_id, &text).parse_mode(ParseMode::Html);
+    let mut request = bot
+        .send_message(&text)
+        .chat_id(chat_id)
+        .parse_mode(ParseMode::Html);
 
     if let Some(keyboard) = keyboard {
         request = request.reply_markup(keyboard);
@@ -194,7 +197,10 @@ pub async fn safe_edit_message_text_html(
         Err(RequestError::Api(api_error)) => match api_error {
             ApiError::MessageNotModified => Ok(()),
             ApiError::MessageToEditNotFound | ApiError::MessageIdInvalid => {
-                let mut send_request = bot.send_message(chat_id, &text).parse_mode(ParseMode::Html);
+                let mut send_request = bot
+                    .send_message(&text)
+                    .chat_id(chat_id)
+                    .parse_mode(ParseMode::Html);
                 if let Some(keyboard) = keyboard {
                     send_request = send_request.reply_markup(keyboard);
                 }
@@ -264,7 +270,7 @@ pub async fn safe_edit_message_text_html_with_fallback(
                 Err(RequestError::Api(api_error)) => match api_error {
                     ApiError::MessageNotModified => Ok(()),
                     ApiError::MessageToEditNotFound | ApiError::MessageIdInvalid => {
-                        let mut send_request = bot.send_message(chat_id, &plain_fallback);
+                        let mut send_request = bot.send_message(&plain_fallback).chat_id(chat_id);
                         if let Some(keyboard) = keyboard {
                             send_request = send_request.reply_markup(keyboard);
                         }
@@ -295,7 +301,10 @@ pub async fn safe_edit_message_text_html_with_fallback(
         Err(RequestError::Api(api_error)) => match api_error {
             ApiError::MessageNotModified => Ok(()),
             ApiError::MessageToEditNotFound | ApiError::MessageIdInvalid => {
-                let mut send_request = bot.send_message(chat_id, &text).parse_mode(ParseMode::Html);
+                let mut send_request = bot
+                    .send_message(&text)
+                    .chat_id(chat_id)
+                    .parse_mode(ParseMode::Html);
                 if let Some(keyboard) = keyboard {
                     send_request = send_request.reply_markup(keyboard);
                 }
@@ -335,7 +344,8 @@ pub async fn safe_send_document(
     caption: impl Into<String>,
 ) -> BotHandlerInternal {
     match bot
-        .send_document(chat_id, document)
+        .send_document(document)
+        .chat_id(chat_id)
         .caption(caption)
         .send()
         .await
@@ -457,7 +467,7 @@ pub async fn safe_send_photo(
     chat_id: ChatId,
     photo: InputFile,
 ) -> BotHandlerInternal {
-    match bot.send_photo(chat_id, photo).send().await {
+    match bot.send_photo(photo).chat_id(chat_id).send().await {
         Ok(_) => Ok(()),
         Err(RequestError::Api(api_error)) => match api_error {
             ApiError::NotEnoughRightsToPostMessages
@@ -486,7 +496,8 @@ pub async fn safe_send_message_with_reply(
 ) -> BotHandlerInternal {
     let text = text.into();
     let mut request = bot
-        .send_message(chat_id, &text)
+        .send_message(&text)
+        .chat_id(chat_id)
         .reply_parameters(reply_parameters);
 
     if let Some(ref keyboard) = keyboard {
@@ -497,7 +508,7 @@ pub async fn safe_send_message_with_reply(
         Ok(_) => Ok(()),
         Err(RequestError::Api(ApiError::MessageToReplyNotFound)) => {
             // Original message was deleted, send without reply
-            let mut fallback = bot.send_message(chat_id, &text);
+            let mut fallback = bot.send_message(&text).chat_id(chat_id);
             if let Some(keyboard) = keyboard {
                 fallback = fallback.reply_markup(keyboard);
             }
@@ -580,7 +591,8 @@ pub async fn safe_send_rich_message_with_reply(
     };
 
     let mut request = bot
-        .send_rich_message(chat_id, rich_message.clone())
+        .send_rich_message(rich_message.clone())
+        .chat_id(chat_id)
         .reply_parameters(reply_parameters);
     if let Some(ref keyboard) = keyboard {
         request = request.reply_markup(keyboard.clone());
@@ -590,7 +602,7 @@ pub async fn safe_send_rich_message_with_reply(
         Ok(_) => Ok(true),
         Err(RequestError::Api(ApiError::MessageToReplyNotFound)) => {
             // Original message was deleted, send without reply.
-            let mut fallback = bot.send_rich_message(chat_id, rich_message);
+            let mut fallback = bot.send_rich_message(rich_message).chat_id(chat_id);
             if let Some(keyboard) = keyboard {
                 fallback = fallback.reply_markup(keyboard);
             }
@@ -655,7 +667,7 @@ pub async fn safe_edit_rich_message_text(
         Ok(_) => Ok(true),
         Err(RequestError::Api(ApiError::MessageToEditNotFound | ApiError::MessageIdInvalid)) => {
             // Original message was deleted, send as new message.
-            let mut send_request = bot.send_rich_message(chat_id, rich_message);
+            let mut send_request = bot.send_rich_message(rich_message).chat_id(chat_id);
             if let Some(keyboard) = keyboard {
                 send_request = send_request.reply_markup(keyboard);
             }
@@ -711,7 +723,8 @@ pub async fn safe_send_message_with_reply_html(
     let text = html_text.into();
     let plain_fallback = plain_fallback.into();
     let mut request = bot
-        .send_message(chat_id, &text)
+        .send_message(&text)
+        .chat_id(chat_id)
         .parse_mode(ParseMode::Html)
         .reply_parameters(reply_parameters.clone());
 
@@ -724,7 +737,8 @@ pub async fn safe_send_message_with_reply_html(
         Err(RequestError::Api(ApiError::CantParseEntities(_))) => {
             // Malformed HTML entities slipped through: retry as plain text.
             let mut plain_request = bot
-                .send_message(chat_id, &plain_fallback)
+                .send_message(&plain_fallback)
+                .chat_id(chat_id)
                 .reply_parameters(reply_parameters);
             if let Some(ref keyboard) = keyboard {
                 plain_request = plain_request.reply_markup(keyboard.clone());
@@ -732,7 +746,7 @@ pub async fn safe_send_message_with_reply_html(
             match plain_request.send().await {
                 Ok(_) => Ok(()),
                 Err(RequestError::Api(ApiError::MessageToReplyNotFound)) => {
-                    let mut fallback = bot.send_message(chat_id, &plain_fallback);
+                    let mut fallback = bot.send_message(&plain_fallback).chat_id(chat_id);
                     if let Some(keyboard) = keyboard {
                         fallback = fallback.reply_markup(keyboard);
                     }
@@ -763,14 +777,18 @@ pub async fn safe_send_message_with_reply_html(
         }
         Err(RequestError::Api(ApiError::MessageToReplyNotFound)) => {
             // Original message was deleted, send without reply
-            let mut fallback = bot.send_message(chat_id, &text).parse_mode(ParseMode::Html);
+            let mut fallback = bot
+                .send_message(&text)
+                .chat_id(chat_id)
+                .parse_mode(ParseMode::Html);
             if let Some(ref keyboard) = keyboard {
                 fallback = fallback.reply_markup(keyboard.clone());
             }
             match fallback.send().await {
                 Ok(_) => Ok(()),
                 Err(RequestError::Api(ApiError::CantParseEntities(_))) => {
-                    let mut plain_fallback_request = bot.send_message(chat_id, &plain_fallback);
+                    let mut plain_fallback_request =
+                        bot.send_message(&plain_fallback).chat_id(chat_id);
                     if let Some(keyboard) = keyboard {
                         plain_fallback_request = plain_fallback_request.reply_markup(keyboard);
                     }

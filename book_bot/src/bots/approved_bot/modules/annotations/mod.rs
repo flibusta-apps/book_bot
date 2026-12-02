@@ -87,14 +87,36 @@ fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// Downloads an annotation image with SSRF protections: http/https only,
-/// public IPs only (checked after DNS resolution and pinned for the
-/// connection), bounded redirects, timeout and size cap.
-async fn download_image(file: &str) -> anyhow::Result<bytes::Bytes> {
+fn resolve_image_url(
+    file: &str,
+    base: Option<&reqwest::Url>,
+) -> Result<Option<reqwest::Url>, url::ParseError> {
+    match reqwest::Url::parse(file) {
+        Ok(url) => Ok(Some(url)),
+        Err(url::ParseError::RelativeUrlWithoutBase) => base.map(|url| url.join(file)).transpose(),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn relative_annotation_images_require_a_base_url() {
+    assert!(resolve_image_url("pic1.jpg", None).unwrap().is_none());
+    let base = reqwest::Url::parse("https://example.com/images/").unwrap();
+    assert_eq!(
+        resolve_image_url("pic1.jpg", Some(&base))
+            .unwrap()
+            .unwrap()
+            .as_str(),
+        "https://example.com/images/pic1.jpg"
+    );
+}
+
+/// Downloads over HTTP(S), pinning DNS to validated public IPs and bounding
+/// the number of redirects, request duration and response size.
+async fn download_image(mut url: reqwest::Url) -> anyhow::Result<bytes::Bytes> {
     use anyhow::{anyhow, bail};
     use futures::StreamExt;
-
-    let mut url = reqwest::Url::parse(file)?;
 
     for _ in 0..=MAX_IMAGE_REDIRECTS {
         if !matches!(url.scheme(), "http" | "https") {
@@ -116,6 +138,7 @@ async fn download_image(file: &str) -> anyhow::Result<bytes::Bytes> {
         }
 
         let client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(std::time::Duration::from_secs(20))
             .connect_timeout(std::time::Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())
@@ -234,12 +257,20 @@ where
     };
 
     if let Some(file) = annotation.get_file() {
-        let image_response = download_image(file).await;
+        let image_response = match resolve_image_url(
+            file,
+            crate::config::CONFIG.annotation_images_base_url.as_ref(),
+        ) {
+            Ok(Some(url)) => download_image(url).await.map(Some),
+            Ok(None) => Ok(None),
+            Err(err) => Err(err.into()),
+        };
 
         match image_response {
-            Ok(data) => {
+            Ok(Some(data)) => {
                 safe_send_photo(&bot, message.chat.id, InputFile::memory(data)).await?;
             }
+            Ok(None) => {}
             Err(err) => log::warn!("Annotation image download failed: {err}"),
         }
     };

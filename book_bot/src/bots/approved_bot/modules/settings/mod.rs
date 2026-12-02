@@ -7,7 +7,6 @@ use book_bot_macros::log_handler;
 use std::collections::HashSet;
 
 use compact_str::CompactString as SmartString;
-use smallvec::SmallVec;
 
 use crate::bots::{
     approved_bot::{
@@ -16,8 +15,9 @@ use crate::bots::{
             safe_edit_message_reply_markup, safe_edit_message_text, safe_send_message,
         },
         services::user_settings::{
-            default_lang_codes, get_langs, get_user_settings, patch_user_settings,
-            DefaultSearchType, FileNameLang, UserSettingsPatch,
+            default_lang_codes, ensure_user_settings, get_langs, get_user_settings,
+            patch_user_settings, set_user_language, DefaultSearchType, FileNameLang,
+            LastUserLanguage, UserSettingsPatch,
         },
         tools::filter_callback_query,
     },
@@ -199,53 +199,60 @@ async fn handle_lang_toggle(
             return Err(err);
         }
     };
-    let allowed_langs: SmallVec<[SmartString; 3]> = match current.as_ref() {
-        Some(s) => s.allowed_langs.iter().map(|l| l.code.clone()).collect(),
-        None => default_lang_codes(),
-    };
-
-    let mut allowed_langs_set: HashSet<SmartString> = HashSet::new();
-    allowed_langs.into_iter().for_each(|v| {
-        allowed_langs_set.insert(v);
-    });
-
-    match callback_data {
-        SettingsCallbackData::Settings => (),
-        SettingsCallbackData::On { code } => {
-            allowed_langs_set.insert(code.clone());
-        }
-        SettingsCallbackData::Off { code } => {
-            allowed_langs_set.remove(code);
-        }
+    let toggle = match callback_data {
+        SettingsCallbackData::Settings => None,
+        SettingsCallbackData::On { code } => Some((code, true)),
+        SettingsCallbackData::Off { code } => Some((code, false)),
         _ => unreachable!("handle_lang_toggle is only called for Settings/On/Off"),
     };
 
-    if allowed_langs_set.is_empty() {
-        safe_answer_callback_query_with_text(
-            bot,
-            cq_id,
-            "Должен быть активен, хотя бы один язык!",
-            true,
-        )
-        .await?;
-
-        return Ok(());
-    }
-
-    // Opening the menu is read-only; only toggles write the language field.
-    if !matches!(callback_data, SettingsCallbackData::Settings) {
-        if let Err(err) = patch_user_settings(
-            user.id,
-            UserSettingsPatch::Languages {
-                allowed_langs: allowed_langs_set.clone().into_iter().collect(),
-            },
-        )
-        .await
-        {
-            safe_send_message(bot, chat_id, "Ошибка! Попробуйте заново(", None).await?;
-            return Err(err);
+    let allowed_langs_set: HashSet<SmartString> = if let Some((code, enabled)) = toggle {
+        let result = async {
+            let current = match current {
+                Some(settings) => settings,
+                None => ensure_user_settings(user, &bot.get_me().await?).await?,
+            };
+            if !enabled && !current.allowed_langs.iter().any(|lang| lang.code != *code) {
+                return Ok(None);
+            }
+            match set_user_language(user.id, code, enabled).await {
+                Err(err) if err.is::<LastUserLanguage>() => Ok(None),
+                result => result.map(Some),
+            }
         }
-    }
+        .await;
+
+        match result {
+            Ok(Some(settings)) => settings
+                .allowed_langs
+                .into_iter()
+                .map(|lang| lang.code)
+                .collect(),
+            Ok(None) => {
+                safe_answer_callback_query_with_text(
+                    bot,
+                    cq_id,
+                    "Должен быть активен хотя бы один язык!",
+                    true,
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(err) => {
+                safe_send_message(bot, chat_id, "Ошибка! Попробуйте заново(", None).await?;
+                return Err(err);
+            }
+        }
+    } else {
+        match current {
+            Some(settings) => settings
+                .allowed_langs
+                .into_iter()
+                .map(|lang| lang.code)
+                .collect(),
+            None => default_lang_codes().into_iter().collect(),
+        }
+    };
 
     let all_langs = match get_langs().await {
         Ok(v) => v,

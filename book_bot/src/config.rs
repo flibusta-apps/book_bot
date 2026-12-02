@@ -2,6 +2,7 @@ use std::sync::LazyLock;
 
 pub struct Config {
     pub telegram_bot_api: reqwest::Url,
+    pub telegram_readiness_url: Option<reqwest::Url>,
     pub telegram_request_timeout_secs: u64,
 
     pub webhook_base_url: String,
@@ -24,6 +25,7 @@ pub struct Config {
 
     pub book_server_url: reqwest::Url,
     pub book_server_api_key: String,
+    pub annotation_images_base_url: Option<reqwest::Url>,
 
     pub cache_server_url: reqwest::Url,
     pub cache_server_api_key: String,
@@ -68,11 +70,20 @@ fn get_env(env: &'static str) -> String {
 
 impl Config {
     pub fn load() -> Config {
+        let webhook_port = get_env("WEBHOOK_PORT")
+            .parse()
+            .unwrap_or_else(|_| panic!("Cannot parse WEBHOOK_PORT"));
+        let optional_url = |name| {
+            std::env::var(name).ok().map(|value| {
+                reqwest::Url::parse(&value).unwrap_or_else(|_| panic!("Cannot parse {name}"))
+            })
+        };
         Config {
             telegram_bot_api: reqwest::Url::parse(&get_env("TELEGRAM_BOT_API_ROOT"))
                 .unwrap_or_else(|_| {
                     panic!("Cannot parse url from TELEGRAM_BOT_API_ROOT env variable")
                 }),
+            telegram_readiness_url: optional_url("TELEGRAM_API_READINESS_URL"),
 
             telegram_request_timeout_secs: std::env::var("TELEGRAM_REQUEST_TIMEOUT_SECS")
                 .map(|value| {
@@ -84,12 +95,14 @@ impl Config {
                 })
                 .unwrap_or(300),
 
-            webhook_base_url: get_env("WEBHOOK_BASE_URL")
+            webhook_base_url: std::env::var("PUBLIC_WEBHOOK_BASE_URL")
+                .unwrap_or_else(|_| {
+                    let legacy = get_env("WEBHOOK_BASE_URL");
+                    format!("{}:{webhook_port}", legacy.trim_end_matches('/'))
+                })
                 .trim_end_matches('/')
                 .to_string(),
-            webhook_port: get_env("WEBHOOK_PORT")
-                .parse()
-                .unwrap_or_else(|_| panic!("Cannot parse WEBHOOK_PORT")),
+            webhook_port,
             webhook_secret_token: {
                 let secret = get_env("WEBHOOK_SECRET_TOKEN");
                 if !validate_webhook_secret(&secret) {
@@ -114,6 +127,7 @@ impl Config {
             book_server_url: reqwest::Url::parse(&get_env("BOOK_SERVER_URL"))
                 .unwrap_or_else(|_| panic!("Cannot parse url from BOOK_SERVER_URL env variable")),
             book_server_api_key: get_non_empty_env("BOOK_SERVER_API_KEY"),
+            annotation_images_base_url: optional_url("ANNOTATION_IMAGES_BASE_URL"),
 
             cache_server_url: reqwest::Url::parse(&get_env("CACHE_SERVER_URL"))
                 .unwrap_or_else(|_| panic!("Cannot parse url from CACHE_SERVER_URL env variable")),

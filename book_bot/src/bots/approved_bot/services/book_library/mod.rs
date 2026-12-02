@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use smallvec::SmallVec;
 
 use crate::{
-    bots::approved_bot::services::{build_url, check_response, HTTP_CLIENT},
+    bots::approved_bot::services::{build_url, check_response, check_search_response, HTTP_CLIENT},
     config,
 };
 
@@ -95,6 +95,29 @@ pub async fn get_genres(
 
 const PAGE_SIZE: &str = "5";
 
+async fn search<T: DeserializeOwned>(
+    resource: &str,
+    query: &str,
+    params: Vec<(&str, SmartString)>,
+) -> anyhow::Result<Option<T>> {
+    if crate::bots::registration::utils::get_token(query).is_some() {
+        anyhow::bail!("Token-like search query refused");
+    }
+    let route = format!("/api/v1/{resource}/search/{{query}}");
+    let url = build_url(
+        &config::CONFIG.book_server_url,
+        ["api", "v1", resource, "search", query],
+    )?;
+    let response = HTTP_CLIENT
+        .get(url)
+        .query(&params)
+        .header("Authorization", &config::CONFIG.book_server_api_key)
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("HTTP request failed for {route}"))?;
+    check_search_response(response, &route).await
+}
+
 pub async fn search_book(
     query: String,
     page: u32,
@@ -105,7 +128,7 @@ pub async fn search_book(
     params.push(("page", page.to_string().into()));
     params.push(("size", PAGE_SIZE.to_string().into()));
 
-    _make_request(&["api", "v1", "books", "search", &query], params).await
+    search("books", &query, params).await
 }
 
 pub async fn search_author(
@@ -118,7 +141,7 @@ pub async fn search_author(
     params.push(("page", page.to_string().into()));
     params.push(("size", PAGE_SIZE.to_string().into()));
 
-    _make_request(&["api", "v1", "authors", "search", &query], params).await
+    search("authors", &query, params).await
 }
 
 pub async fn search_sequence(
@@ -131,7 +154,7 @@ pub async fn search_sequence(
     params.push(("page", page.to_string().into()));
     params.push(("size", PAGE_SIZE.to_string().into()));
 
-    _make_request(&["api", "v1", "sequences", "search", &query], params).await
+    search("sequences", &query, params).await
 }
 
 pub async fn search_translator(
@@ -144,7 +167,7 @@ pub async fn search_translator(
     params.push(("page", page.to_string().into()));
     params.push(("size", PAGE_SIZE.to_string().into()));
 
-    _make_request(&["api", "v1", "translators", "search", &query], params).await
+    search("translators", &query, params).await
 }
 
 pub async fn get_book_annotation(id: u32) -> anyhow::Result<Option<types::BookAnnotation>> {

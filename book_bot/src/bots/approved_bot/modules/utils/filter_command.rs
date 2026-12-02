@@ -34,9 +34,9 @@ where
     Output: CommandParse<Output> + Send + Sync + 'static,
 {
     dptree::entry().chain(dptree::filter_map(move |message: Message, me: Me| {
-        let bot_name = me.user.username.unwrap_or_default();
+        let bot_name = me.username().unwrap_or_default();
         message.text().and_then(|text| {
-            let normalized = strip_bot_mention(text, &bot_name);
+            let normalized = strip_bot_mention(text, bot_name);
             Output::parse(&normalized).ok()
         })
     }))

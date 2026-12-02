@@ -431,6 +431,17 @@ pub fn build_rich_pages(raw: &str, block_budget: usize, total_budget: usize) -> 
 mod tests {
     use super::*;
 
+    #[test]
+    fn deeply_nested_markup_reaches_rich_pages_as_plain_text() {
+        let raw = "[b]".repeat(100) + "text" + &"[/b]".repeat(100);
+        let pages = build_rich_pages(&raw, 4096, 25_000);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].plain, raw);
+        let block = serde_json::to_string(&pages[0].blocks[0]).unwrap();
+        assert!(block.contains(&raw));
+        assert!(!block.contains("\"bold\""));
+    }
+
     fn utf16_len_of(s: &str) -> usize {
         s.chars().map(char::len_utf16).sum()
     }

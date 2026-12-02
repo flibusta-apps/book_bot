@@ -23,7 +23,6 @@ use teloxide::prelude::*;
 
 use moka::future::Cache;
 
-use crate::bots_manager::bot_manager_client::delete_bot;
 use crate::bots_manager::error_classification::is_expected_telegram_error;
 use crate::config;
 
@@ -83,6 +82,11 @@ pub static BOTS_DATA: LazyLock<Cache<String, BotData>> = LazyLock::new(|| Cache:
 pub(super) static BOTS_STATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static BOTS_VERSIONS: LazyLock<Cache<String, u64>> = LazyLock::new(|| Cache::builder().build());
 static NEXT_BOT_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static QUARANTINED: LazyLock<Cache<String, ()>> = LazyLock::new(|| {
+    Cache::builder()
+        .time_to_live(Duration::from_secs(300))
+        .build()
+});
 pub static INITED_BOT_TOKENS: LazyLock<Cache<String, ()>> =
     LazyLock::new(|| Cache::builder().build());
 pub static COMMANDS_SET_BOT_TOKENS: LazyLock<Cache<String, ()>> =
@@ -93,12 +97,29 @@ async fn remove_bot_state(token: &str) {
     BOTS_VERSIONS.invalidate(token).await;
     INITED_BOT_TOKENS.invalidate(token).await;
     COMMANDS_SET_BOT_TOKENS.invalidate(token).await;
+    QUARANTINED.invalidate(token).await;
     BOTS_ROUTES.remove(token).await;
+}
+
+async fn quarantine_bot(data: &BotData, version: u64) {
+    let _guard = BOTS_STATE_LOCK.lock().await;
+    if BOTS_VERSIONS.get(&data.token).await == Some(version) {
+        log::warn!(
+            "getMe returned HTTP 401 for Bot(id={}); quarantining for five minutes",
+            data.id
+        );
+        QUARANTINED.insert(data.token.clone(), ()).await;
+        INITED_BOT_TOKENS.invalidate(&data.token).await;
+        BOTS_ROUTES.remove(&data.token).await;
+    }
 }
 
 async fn publish_started_bot(token: String, version: u64, route: StopTokenWithSender) -> bool {
     let _guard = BOTS_STATE_LOCK.lock().await;
-    if BOTS_DATA.contains_key(&token) && BOTS_VERSIONS.get(&token).await == Some(version) {
+    if BOTS_DATA.contains_key(&token)
+        && !QUARANTINED.contains_key(&token)
+        && BOTS_VERSIONS.get(&token).await == Some(version)
+    {
         BOTS_ROUTES.insert(token, route).await;
         true
     } else {
@@ -125,16 +146,18 @@ async fn webhook_check_breaker_tripped(bot_id: u32) -> bool {
 
 enum WebhookAction {
     NoAction,
-    ReSet { url_missing: bool },
+    ReSet { url_mismatch: bool },
 }
 
-fn decide_webhook_action(webhook_info: &teloxide::types::WebhookInfo) -> WebhookAction {
+fn decide_webhook_action(
+    webhook_info: &teloxide::types::WebhookInfo,
+    expected: &reqwest::Url,
+) -> WebhookAction {
+    if webhook_info.url.as_ref() != Some(expected) {
+        return WebhookAction::ReSet { url_mismatch: true };
+    }
     if webhook_info.pending_update_count == 0 {
         return WebhookAction::NoAction;
-    }
-
-    if webhook_info.url.is_none() {
-        return WebhookAction::ReSet { url_missing: true };
     }
 
     if let Some(ref err_msg) = webhook_info.last_error_message {
@@ -143,7 +166,9 @@ fn decide_webhook_action(webhook_info: &teloxide::types::WebhookInfo) -> Webhook
         } else {
             log::error!("Webhook last error: {err_msg}");
         }
-        return WebhookAction::ReSet { url_missing: false };
+        return WebhookAction::ReSet {
+            url_mismatch: false,
+        };
     }
 
     WebhookAction::NoAction
@@ -218,7 +243,9 @@ impl BotsManager {
         let mut set_webhook_tasks = JoinSet::new();
 
         for bot_data in bots_data.iter() {
-            if INITED_BOT_TOKENS.contains_key(&bot_data.token) {
+            if INITED_BOT_TOKENS.contains_key(&bot_data.token)
+                || QUARANTINED.contains_key(&bot_data.token)
+            {
                 continue;
             }
 
@@ -229,17 +256,24 @@ impl BotsManager {
                 let _permit = semaphore.acquire().await.unwrap();
                 let version = {
                     let _guard = BOTS_STATE_LOCK.lock().await;
-                    if BOTS_DATA.get(&bot_data.token).await.as_ref() != Some(&bot_data) {
+                    if BOTS_DATA.get(&bot_data.token).await.as_ref() != Some(&bot_data)
+                        || QUARANTINED.contains_key(&bot_data.token)
+                    {
                         return;
                     }
-                    BOTS_VERSIONS.get(&bot_data.token).await
+                    let Some(version) = BOTS_VERSIONS.get(&bot_data.token).await else {
+                        return;
+                    };
+                    version
                 };
 
-                let webhook_status = set_webhook(&bot_data).await;
+                let webhook_status = set_webhook(&bot_data, version).await;
 
                 if webhook_status {
                     let _guard = BOTS_STATE_LOCK.lock().await;
-                    if version.is_some() && BOTS_VERSIONS.get(&bot_data.token).await == version {
+                    if BOTS_VERSIONS.get(&bot_data.token).await == Some(version)
+                        && !QUARANTINED.contains_key(&bot_data.token)
+                    {
                         INITED_BOT_TOKENS.insert(bot_data.token.clone(), ()).await;
                     }
                 }
@@ -305,9 +339,14 @@ impl BotsManager {
 
     pub async fn check_pending_updates() {
         for (token, bot_data) in BOTS_DATA.iter() {
-            if webhook_check_breaker_tripped(bot_data.id).await {
+            if QUARANTINED.contains_key(token.as_str())
+                || webhook_check_breaker_tripped(bot_data.id).await
+            {
                 continue;
             }
+            let Some(version) = BOTS_VERSIONS.get(token.as_str()).await else {
+                continue;
+            };
 
             let bot = internal::telegram_bot(token.as_str()).throttle(Limits::default());
 
@@ -317,35 +356,35 @@ impl BotsManager {
                 Ok(webhook_info) => {
                     record_webhook_check_success(bot_data.id).await;
 
-                    match decide_webhook_action(&webhook_info) {
+                    let expected = internal::expected_webhook_url(&token);
+                    match decide_webhook_action(&webhook_info, &expected) {
                         WebhookAction::NoAction => continue,
-                        WebhookAction::ReSet { url_missing } => {
-                            if url_missing {
+                        WebhookAction::ReSet { url_mismatch } => {
+                            if url_mismatch {
                                 log::warn!(
-                                    "Webhook URL missing for Bot(id={}) despite pending updates; re-setting",
+                                    "Webhook URL differs for Bot(id={}); re-setting",
                                     bot_data.id
                                 );
                             }
 
-                            if !set_webhook(&bot_data).await {
+                            if BOTS_VERSIONS.get(token.as_str()).await == Some(version)
+                                && !QUARANTINED.contains_key(token.as_str())
+                                && !set_webhook(&bot_data, version).await
+                            {
                                 log::error!("Failed to re-set webhook for Bot(id={})", bot_data.id);
                             }
                         }
                     }
                 }
                 Err(err) => {
-                    let error_message = err.to_string();
-
-                    if error_message.contains("Invalid bot token") {
-                        {
-                            let _guard = BOTS_STATE_LOCK.lock().await;
-                            remove_bot_state(token.as_str()).await;
-                        }
-                        if let Err(d_err) = delete_bot(bot_data.id).await {
-                            log::error!("Error deleting bot {}: {:?}", bot_data.id, d_err);
-                        };
+                    if matches!(
+                        err,
+                        teloxide::RequestError::Api(teloxide::ApiError::InvalidToken)
+                    ) {
+                        internal::confirm_invalid_token(&bot_data, version).await;
                         continue;
                     }
+                    let error_message = err.to_string();
 
                     if is_expected_telegram_error(&error_message) {
                         log::warn!("Error getting webhook info (expected): {error_message}");
@@ -365,7 +404,10 @@ impl BotsManager {
             .build()
             .expect("Failed to build HTTP client for readiness check");
 
-        let url = config::CONFIG.telegram_bot_api.clone();
+        // Local Bot API roots commonly return 404. Only an explicitly
+        // configured health endpoint is expected to return a success status.
+        let readiness_url = config::CONFIG.telegram_readiness_url.as_ref();
+        let url = readiness_url.unwrap_or(&config::CONFIG.telegram_bot_api);
 
         log::info!("Waiting for Telegram Bot API at {url} to become ready...");
 
@@ -374,7 +416,10 @@ impl BotsManager {
         loop {
             let result = tokio::select! {
                 _ = shutdown_rx.changed() => return false,
-                r = client.get(url.clone()).send() => r,
+                r = client.get(url.clone()).send() => r.map_err(|err| err.without_url().to_string()).and_then(|response| {
+                    if readiness_url.is_none() || response.status().is_success() { Ok(()) }
+                    else { Err(format!("HTTP {}", response.status())) }
+                }),
             };
             match result {
                 Ok(_) => {
@@ -612,26 +657,31 @@ mod tests {
     fn no_action_when_no_pending_updates() {
         let info = webhook_info(Some("https://example.com/token/"), 0, Some("boom"));
         assert!(matches!(
-            decide_webhook_action(&info),
+            decide_webhook_action(&info, info.url.as_ref().unwrap()),
             WebhookAction::NoAction
         ));
     }
 
     #[test]
-    fn reset_when_url_missing_despite_pending_updates() {
-        let info = webhook_info(None, 5, None);
-        assert!(matches!(
-            decide_webhook_action(&info),
-            WebhookAction::ReSet { url_missing: true }
-        ));
+    fn reset_when_url_is_wrong_even_without_pending_updates() {
+        let expected = reqwest::Url::parse("https://example.com/token/").unwrap();
+        for url in [None, Some("https://example.com:8443/token/")] {
+            let info = webhook_info(url, 0, None);
+            assert!(matches!(
+                decide_webhook_action(&info, &expected),
+                WebhookAction::ReSet { url_mismatch: true }
+            ));
+        }
     }
 
     #[test]
     fn reset_when_last_error_present() {
         let info = webhook_info(Some("https://example.com/token/"), 5, Some("boom"));
         assert!(matches!(
-            decide_webhook_action(&info),
-            WebhookAction::ReSet { url_missing: false }
+            decide_webhook_action(&info, info.url.as_ref().unwrap()),
+            WebhookAction::ReSet {
+                url_mismatch: false
+            }
         ));
     }
 
@@ -639,7 +689,7 @@ mod tests {
     fn no_action_when_pending_but_no_error_and_url_present() {
         let info = webhook_info(Some("https://example.com/token/"), 5, None);
         assert!(matches!(
-            decide_webhook_action(&info),
+            decide_webhook_action(&info, info.url.as_ref().unwrap()),
             WebhookAction::NoAction
         ));
     }

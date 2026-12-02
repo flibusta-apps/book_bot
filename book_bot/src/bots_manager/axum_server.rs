@@ -17,7 +17,7 @@ use tower_http::trace::{self, TraceLayer};
 use tracing::log;
 use tracing::Level;
 
-use super::{publish_started_bot, BOTS_STATE_LOCK, BOTS_VERSIONS};
+use super::{publish_started_bot, BOTS_STATE_LOCK, BOTS_VERSIONS, QUARANTINED};
 use crate::bots_manager::utils::{mask_token, mask_uri_path, truncate_for_log};
 use crate::bots_manager::{internal::start_bot, BOTS_DATA, BOTS_ROUTES};
 use crate::config;
@@ -84,13 +84,18 @@ pub async fn start_axum_server(
         if !BOTS_DATA.contains_key(&token) {
             return StatusCode::NOT_FOUND;
         }
+        if QUARANTINED.contains_key(&token) {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        }
 
-        let (_, stop_flag, r_tx, _dispatcher_handle) = match BOTS_ROUTES.get(&token).await {
+        let (_, stop_flag, r_tx, dispatcher_handle) = match BOTS_ROUTES.get(&token).await {
             Some(tx) => tx,
             None => {
                 'creator: {
                     let start_bot_mutex = start_bot_locks.for_token(&token);
-                    let _guard = start_bot_mutex.lock().await;
+                    let Ok(_guard) = start_bot_mutex.try_lock() else {
+                        return StatusCode::SERVICE_UNAVAILABLE;
+                    };
 
                     if BOTS_ROUTES.contains_key(&token) {
                         break 'creator;
@@ -98,14 +103,19 @@ pub async fn start_axum_server(
 
                     let (bot_data, version) = {
                         let _state_guard = BOTS_STATE_LOCK.lock().await;
+                        if QUARANTINED.contains_key(&token) {
+                            return StatusCode::SERVICE_UNAVAILABLE;
+                        }
                         match (BOTS_DATA.get(&token).await, BOTS_VERSIONS.get(&token).await) {
                             (Some(data), Some(version)) => (data, version),
                             _ => return StatusCode::NOT_FOUND,
                         }
                     };
-                    let route = start_bot(&bot_data, version).await;
+                    let Some(route) = start_bot(&bot_data, version).await else {
+                        return StatusCode::SERVICE_UNAVAILABLE;
+                    };
                     if !publish_started_bot(token.clone(), version, route).await {
-                        return StatusCode::NOT_FOUND;
+                        return StatusCode::SERVICE_UNAVAILABLE;
                     }
                 }
 
@@ -127,7 +137,7 @@ pub async fn start_axum_server(
             Some(v) => v,
         };
 
-        if stop_flag.is_stopped() {
+        if stop_flag.is_stopped() || dispatcher_handle.is_finished() {
             BOTS_ROUTES.remove(&token).await;
             return StatusCode::SERVICE_UNAVAILABLE;
         }
@@ -164,7 +174,10 @@ pub async fn start_axum_server(
                 if !BOTS_DATA.contains_key(&token) {
                     return StatusCode::NOT_FOUND;
                 }
-                if stop_flag.is_stopped() {
+                if stop_flag.is_stopped()
+                    || dispatcher_handle.is_finished()
+                    || QUARANTINED.contains_key(&token)
+                {
                     return StatusCode::SERVICE_UNAVAILABLE;
                 }
                 match tx.try_send(Ok(update)) {

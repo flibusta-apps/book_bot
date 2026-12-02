@@ -51,7 +51,7 @@ pub async fn get_cached_message(
         }
     }
 
-    let response = retry_on_429(user_id.is_some(), || {
+    let response = retry_on_429(|| {
         let mut req = CACHE_HTTP_CLIENT
             .get(url.clone())
             .header("Authorization", &config::CONFIG.cache_server_api_key);
@@ -126,7 +126,7 @@ pub async fn download_file(
         url.query_pairs_mut().append_pair("normalized", "false");
     }
 
-    let response = retry_on_429(user_id.is_some(), || {
+    let response = retry_on_429(|| {
         let mut req = CACHE_HTTP_CLIENT
             .get(url.clone())
             .header("Authorization", &config::CONFIG.cache_server_api_key);

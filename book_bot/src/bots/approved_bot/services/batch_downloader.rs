@@ -43,9 +43,29 @@ pub struct Task {
     pub status: TaskStatus,
     pub status_description: String,
     pub error_message: Option<String>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub retry_after_secs: Option<u64>,
     pub result_filename: Option<String>,
     pub content_size: Option<u64>,
 }
+
+impl Task {
+    pub fn is_rate_limited(&self) -> bool {
+        match self.error_code.as_deref() {
+            Some(code) => code == "rate_limited",
+            None => self
+                .error_message
+                .as_deref()
+                .is_some_and(|msg| msg.to_ascii_lowercase().contains("rate limit")),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Temporary error checking archive status: {0}")]
+pub struct TaskStatusUnavailable(#[source] reqwest::Error);
 
 const DEFAULT_QUEUE_FULL_RETRY_SECS: u64 = 30;
 
@@ -110,9 +130,36 @@ pub async fn get_task(task_id: &str) -> anyhow::Result<Task> {
         .get(url)
         .header("Authorization", &config::CONFIG.batch_downloader_api_key)
         .send()
-        .await?;
+        .await
+        .map_err(TaskStatusUnavailable)?;
 
-    check_response(response, &[])
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("batch-downloader service returned an empty response"))
+    if response.status().is_server_error() {
+        return Err(TaskStatusUnavailable(response.error_for_status().unwrap_err()).into());
+    }
+
+    let task = response.error_for_status()?.json().await.map_err(|err| {
+        if err.is_body() || err.is_timeout() {
+            TaskStatusUnavailable(err).into()
+        } else {
+            anyhow::Error::from(err)
+        }
+    })?;
+    Ok(task)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_error_code_but_accepts_legacy_error_messages() {
+        let mut task: Task = serde_json::from_str(r#"{"id":"1","status":"failed","status_description":"error","error_message":"Rate limit reached"}"#).unwrap();
+        assert!(task.is_rate_limited());
+        assert_eq!(task.retry_after_secs, None);
+        task.error_code = Some("other".into());
+        assert!(!task.is_rate_limited());
+        task.error_code = Some("rate_limited".into());
+        task.error_message = None;
+        assert!(task.is_rate_limited());
+    }
 }
