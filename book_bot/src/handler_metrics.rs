@@ -34,11 +34,32 @@ impl Drop for HandlerMetricsGuard {
 
 #[cfg(test)]
 mod tests {
+    use super::HandlerMetricsGuard;
+    use axum_prometheus::{metrics_exporter_prometheus::PrometheusHandle, PrometheusMetricLayer};
     use book_bot_macros::log_handler;
     use metrics::{
         Counter, CounterFn, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit,
     };
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    #[tokio::test]
+    async fn prometheus_exports_handler_requests() {
+        static HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
+        let handle = HANDLE.get_or_init(|| PrometheusMetricLayer::pair().1);
+
+        drop(HandlerMetricsGuard::new("prometheus_export_test"));
+
+        let output = handle.render();
+        assert!(
+            output.lines().any(|line| {
+                line.starts_with("handler_requests_total{")
+                    && line.contains(r#"handler="prometheus_export_test""#)
+                    && line.contains(r#"status="success""#)
+                    && line.ends_with(" 1")
+            }),
+            "missing labelled handler_requests_total sample in /metrics:\n{output}"
+        );
+    }
 
     #[derive(Default)]
     struct ErrorCountingRecorder {
