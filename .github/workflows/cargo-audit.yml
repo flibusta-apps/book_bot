@@ -7,7 +7,6 @@ on:
 
 permissions:
   contents: read
-  checks: write
 
 jobs:
   audit:
@@ -16,7 +15,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Audit dependencies
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      # Fails on vulnerabilities; unmaintained/yanked advisories are printed as warnings.
+      - name: cargo audit
+        run: cargo audit
